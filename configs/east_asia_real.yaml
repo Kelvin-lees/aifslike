@@ -1,0 +1,46 @@
+domain:
+  name: east_asia_0p25
+  lat_min: 15.0
+  lat_max: 60.0
+  lon_min: 90.0
+  lon_max: 170.0
+  dlat: 0.25
+  dlon: 0.25
+
+state:
+  pressure_levels_hpa: [1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 150, 100, 50]
+  upper_air_variables: [z, t, q, u, v]
+  surface_variables: [t2m, d2m, u10, v10, msl, sp, tcwv, sst]
+  diagnostic_variables: [tp6h]
+  history: 2
+  dt_hours: 6
+
+forcing:
+  use_lateral_boundary: true
+  boundary_width: 8
+  use_static: true
+  static_variables: [land_sea_mask, orography, latitude, longitude]
+
+model:
+  hidden: 96
+  processor_blocks: 10
+  dilation_cycle: [1, 2, 4, 8]
+  dropout: 0.05
+  predict_increment: true
+  boundary_blend_width: 8
+
+training:
+  batch_size: 1
+  learning_rate: 0.0002
+  weight_decay: 0.01
+  rollout_steps: 2
+  grad_clip: 1.0
+  precision: float32
+
+assimilation:
+  window_steps: 4
+  background_error_std: 1.0
+  observation_error_std: 1.0
+  optimizer: lbfgs
+  max_outer_steps: 60
+

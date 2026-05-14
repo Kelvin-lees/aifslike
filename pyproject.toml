@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kim-da-regional-aifs"
+version = "0.1.0"
+description = "MacBook-scale regional AIFS and differentiable 4D-Var prototype"
+requires-python = ">=3.9"
+dependencies = [
+  "numpy>=1.24",
+  "torch>=2.2",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+]
+anemoi = [
+  "anemoi-datasets",
+  "anemoi-graphs",
+  "anemoi-models",
+  "anemoi-training",
+  "anemoi-inference",
+]
+real-data = [
+  "xarray>=2024.1",
+  "netcdf4>=1.6",
+  "zarr>=2.16",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,20 @@
+Metadata-Version: 2.4
+Name: kim-da-regional-aifs
+Version: 0.1.0
+Summary: MacBook-scale regional AIFS and differentiable 4D-Var prototype
+Requires-Python: >=3.9
+Requires-Dist: numpy>=1.24
+Requires-Dist: torch>=2.2
+Requires-Dist: pyyaml>=6.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Provides-Extra: anemoi
+Requires-Dist: anemoi-datasets; extra == "anemoi"
+Requires-Dist: anemoi-graphs; extra == "anemoi"
+Requires-Dist: anemoi-models; extra == "anemoi"
+Requires-Dist: anemoi-training; extra == "anemoi"
+Requires-Dist: anemoi-inference; extra == "anemoi"
+Provides-Extra: real-data
+Requires-Dist: xarray>=2024.1; extra == "real-data"
+Requires-Dist: netcdf4>=1.6; extra == "real-data"
+Requires-Dist: zarr>=2.16; extra == "real-data"

@@ -1,0 +1,11 @@
+era5_east_asia
+era5_1h
+era5_east_asia_*
+*.zarr
+*.nc
+*.npz
+*.pt
+.venv
+__pycache__
+*.partial
+*.concat-tmp

@@ -1,0 +1,38 @@
+domain:
+  name: korea_northwest_pacific_toy
+  ny: 32
+  nx: 48
+  lat_min: 20.0
+  lat_max: 52.0
+  lon_min: 110.0
+  lon_max: 150.0
+
+state:
+  variables:
+    - z500
+    - t850
+    - q700
+    - u850
+    - v850
+    - t2m
+    - mslp
+  history: 2
+  dt_hours: 6
+
+model:
+  hidden: 64
+  message_passing_steps: 4
+  processor_layers: 2
+
+training:
+  batch_size: 2
+  learning_rate: 0.0003
+  rollout_steps: 2
+
+assimilation:
+  window_steps: 4
+  background_error_std: 0.6
+  observation_error_std: 0.8
+  optimizer: lbfgs
+  max_outer_steps: 80
+
