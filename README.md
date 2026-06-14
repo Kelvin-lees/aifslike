@@ -21,6 +21,14 @@ real-data path adds pressure-level atmospheric channels, surface fields, lateral
 boundary forcing, NetCDF/Zarr loading, and differentiable satellite radiance
 operators.
 
+For the staged development workflow, validation gates, and remaining work, see
+[`docs/development_workflow.md`](docs/development_workflow.md).
+For the corrected automatic-differentiation 4D-Var implementation and checks,
+see [`docs/autograd_4dvar.md`](docs/autograd_4dvar.md).
+For direct L1B radiance assimilation preprocessing and the RTTOV 14 integration
+contract, see
+[`docs/satellite_l1b_rttov_strategy.md`](docs/satellite_l1b_rttov_strategy.md).
+
 ## Quick Start
 
 ```bash

@@ -21,9 +21,11 @@
 구조는 다음과 같다.
 
 - history encoder
-- latitude/longitude 정적 feature
+- latitude/longitude, land-sea mask, 지형고도 proxy 정적 feature
 - 다음 시각 lateral boundary forcing
-- dilation cycle을 갖는 residual message-passing processor
+- grid-to-mesh encoder와 mesh-to-grid decoder
+- 8방향 edge-conditioned graph message passing
+- fine/coarse mesh 사이의 다중 해상도 정보 교환
 - increment prediction
 - 경계 blend로 제한영역 경계조건 유지
 
@@ -31,9 +33,11 @@
 
 ```bash
 python -m kim_da.experiments.train_real \
-  --data /path/to/east_asia_analysis.zarr \
+  --data east_asia_1h_2023.zarr east_asia_1h_2024.zarr east_asia_1h_2025.zarr \
   --save-stats stats/east_asia_stats.npz \
-  --steps 1000
+  --stats-samples 256 \
+  --steps 1000 \
+  --checkpoint real_regional_aifs_mesh.pt
 ```
 
 ## 입력자료 요구조건
@@ -49,6 +53,11 @@ ERA5/KIM/LDAPS 변수명이 다르면 `AnalysisDataset(..., variable_aliases={..
 로더는 위도 내림차순 자료를 자동으로 오름차순 정렬하고, 기본적으로 설정된
 동아시아 격자에 `xarray.interp`로 맞춘다. 이미 목표 격자라면
 `interpolate_to_domain=False`로 끌 수 있다.
+
+로더는 자료의 native time step이 모델의 `dt_hours`와 일치하는지 검사한다.
+현재 `east_asia_1h_2023.zarr`부터 `east_asia_1h_2025.zarr`까지는 1시간
+간격으로 설정한다. SST의 육지 0 K 값은 정규화 통계와 loss에서 제외하며,
+SST 유효영역과 surface pressure로 land-sea mask와 지형고도 proxy를 만든다.
 
 ## 위성자료동화
 

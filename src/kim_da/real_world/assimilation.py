@@ -17,19 +17,89 @@ class RealRadianceBatch:
     error_std: torch.Tensor
 
 
+@dataclass(frozen=True)
+class FourDVarCost:
+    total: torch.Tensor
+    background: torch.Tensor
+    observation: torch.Tensor
+
+
+def _validate_observation(obs: RealRadianceBatch, states: torch.Tensor) -> None:
+    if not 0 <= obs.time_index < states.shape[1]:
+        raise ValueError(
+            f"Observation time_index={obs.time_index} is outside the state window "
+            f"[0, {states.shape[1] - 1}]."
+        )
+    if obs.latlon.ndim != 2 or obs.latlon.shape[1] != 2:
+        raise ValueError("Observation latlon must have shape [points, 2].")
+    expected = (states.shape[0], len(obs.channel_set.channels), obs.latlon.shape[0])
+    if tuple(obs.values.shape) != expected:
+        raise ValueError(f"Observation values must have shape {expected}, got {tuple(obs.values.shape)}.")
+    if obs.error_std.numel() != len(obs.channel_set.channels):
+        raise ValueError("Observation error_std must contain one value per channel.")
+    if not torch.isfinite(obs.values).all():
+        raise ValueError("Observation values contain non-finite entries.")
+    if not torch.isfinite(obs.error_std).all() or torch.any(obs.error_std <= 0):
+        raise ValueError("Observation error_std must be finite and strictly positive.")
+
+
 def real_observation_cost(
     states: torch.Tensor,
     observations: list[RealRadianceBatch],
     operator: PressureLevelRadianceOperator,
 ) -> torch.Tensor:
+    """Return mean scalar-observation cost, preserving observation-count weighting."""
     total = torch.zeros((), device=states.device, dtype=states.dtype)
-    if not observations:
-        return total
+    count = 0
     for obs in observations:
+        _validate_observation(obs, states)
         hx = operator.observe_points(states[:, obs.time_index], obs.channel_set, obs.latlon)
-        err = obs.error_std.to(device=states.device, dtype=states.dtype).view(1, -1, 1).clamp_min(1e-6)
-        total = total + 0.5 * torch.mean(((hx - obs.values) / err) ** 2)
-    return total / len(observations)
+        values = obs.values.to(device=states.device, dtype=states.dtype)
+        err = obs.error_std.to(device=states.device, dtype=states.dtype).view(1, -1, 1)
+        residual = (hx - values) / err
+        total = total + 0.5 * torch.sum(residual**2)
+        count += residual.numel()
+    return total / max(count, 1)
+
+
+def real_fourdvar_cost(
+    model: RealRegionalAIFS,
+    control_state: torch.Tensor,
+    background_state: torch.Tensor,
+    fixed_previous: torch.Tensor,
+    boundaries: torch.Tensor | None,
+    observations: list[RealRadianceBatch],
+    radiance_operator: PressureLevelRadianceOperator,
+    background_std: torch.Tensor,
+    control_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, FourDVarCost]:
+    """Build the differentiable 4D-Var state trajectory and objective."""
+    if control_mask is None:
+        control_mask = torch.ones_like(control_state)
+    x0 = background_state + control_mask * control_state
+    window_steps = max((obs.time_index for obs in observations), default=0)
+    if boundaries is not None:
+        if boundaries.ndim != 5 or boundaries.shape[1] < window_steps:
+            raise ValueError(
+                f"boundaries must have shape [batch, >= {window_steps}, channels, ny, nx]."
+            )
+        boundaries = boundaries[:, :window_steps].detach()
+    initial_history = torch.cat([fixed_previous, x0[:, None]], dim=1)
+    forecast = model.differentiable_rollout(initial_history, window_steps, boundaries=boundaries)
+    states = torch.cat([x0[:, None], forecast], dim=1)
+    bstd = background_std.to(device=x0.device, dtype=x0.dtype).clamp_min(1e-6)
+    jb = 0.5 * torch.mean(((x0 - background_state) / bstd) ** 2)
+    jo = real_observation_cost(states, observations, radiance_operator)
+    costs = FourDVarCost(total=jb + jo, background=jb, observation=jo)
+    return states, costs
+
+
+def _default_control_mask(model: RealRegionalAIFS, state: torch.Tensor) -> torch.Tensor:
+    mask = torch.ones_like(state)
+    if "sst" in model.spec.surface_variables:
+        sst_idx = model.spec.upper_air_channels + model.spec.surface_variables.index("sst")
+        mask[:, sst_idx] = 1.0 - model.land_sea_mask.to(device=state.device, dtype=state.dtype)
+    return mask
 
 
 def real_fourdvar_optimize(
@@ -41,28 +111,61 @@ def real_fourdvar_optimize(
     background_std: torch.Tensor,
     outer_steps: int = 60,
     lr: float = 0.08,
+    control_mask: torch.Tensor | None = None,
+    tolerance: float = 1e-7,
 ) -> tuple[torch.Tensor, list[float]]:
+    """Optimize the initial normalized state through the frozen AIFS forecast model."""
+    if background_history.ndim != 5:
+        raise ValueError("background_history must have shape [batch, history, channels, ny, nx].")
+    if outer_steps < 0:
+        raise ValueError("outer_steps must be non-negative.")
     xb0 = background_history[:, -1].detach()
-    x0 = xb0.clone().requires_grad_(True)
     fixed_previous = background_history[:, :-1].detach()
-    optimizer = torch.optim.LBFGS([x0], lr=lr, max_iter=1, line_search_fn="strong_wolfe")
+    mask = _default_control_mask(model, xb0) if control_mask is None else control_mask.to(xb0)
+    if mask.shape != xb0.shape:
+        raise ValueError(f"control_mask must have shape {tuple(xb0.shape)}, got {tuple(mask.shape)}.")
+    control = torch.zeros_like(xb0, requires_grad=True)
+    optimizer = torch.optim.LBFGS([control], lr=lr, max_iter=1, line_search_fn="strong_wolfe")
     costs: list[float] = []
-    window_steps = max((obs.time_index for obs in observations), default=0)
-    bstd = background_std.to(device=xb0.device, dtype=xb0.dtype)
+    parameter_flags = [parameter.requires_grad for parameter in model.parameters()]
+    was_training = model.training
+    model.eval()
+    model.requires_grad_(False)
+
+    def objective() -> FourDVarCost:
+        _, components = real_fourdvar_cost(
+            model=model,
+            control_state=control,
+            background_state=xb0,
+            fixed_previous=fixed_previous,
+            boundaries=boundaries,
+            observations=observations,
+            radiance_operator=radiance_operator,
+            background_std=background_std,
+            control_mask=mask,
+        )
+        return components
 
     def closure() -> torch.Tensor:
         optimizer.zero_grad()
-        initial_history = torch.cat([fixed_previous, x0[:, None]], dim=1)
-        forecast = model.differentiable_rollout(initial_history, window_steps, boundaries=boundaries)
-        states = torch.cat([x0[:, None], forecast], dim=1)
-        jb = 0.5 * torch.mean(((x0 - xb0) / bstd.clamp_min(1e-6)) ** 2)
-        jo = real_observation_cost(states, observations, radiance_operator)
-        cost = jb + jo
-        cost.backward()
-        return cost
+        components = objective()
+        components.total.backward()
+        return components.total
 
-    for _ in range(outer_steps):
-        cost = optimizer.step(closure)
-        costs.append(float(cost.detach().cpu()))
-    return x0.detach(), costs
-
+    try:
+        with torch.no_grad():
+            costs.append(float(objective().total.cpu()))
+        for _ in range(outer_steps):
+            optimizer.step(closure)
+            with torch.no_grad():
+                current = float(objective().total.cpu())
+            costs.append(current)
+            if abs(costs[-2] - costs[-1]) <= tolerance * max(1.0, abs(costs[-2])):
+                break
+        analysis = xb0 + mask * control.detach()
+    finally:
+        for parameter, requires_grad in zip(model.parameters(), parameter_flags):
+            parameter.requires_grad_(requires_grad)
+            parameter.grad = None
+        model.train(was_training)
+    return analysis, costs

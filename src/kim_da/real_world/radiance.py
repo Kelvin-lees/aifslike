@@ -44,6 +44,17 @@ def default_real_channel_sets() -> dict[str, RealSatelliteChannelSet]:
             widths_hpa=(80,) * 16,
             error_std=(0.45,) * 16,
         ),
+        # GK2A AMI / Himawari water-vapor proxy (3 WV channels at 6.3/6.9/7.3 um).
+        # Real IR window channels would need surface emissivity treatment — left
+        # to RTTOV integration (Scope B / real-data path).
+        "gk2a_wv": RealSatelliteChannelSet(
+            name="gk2a_wv",
+            channels=("6.3um", "6.9um", "7.3um"),
+            variable="q",
+            peak_levels_hpa=(300, 500, 700),
+            widths_hpa=(80, 100, 120),
+            error_std=(1.0, 1.2, 1.5),
+        ),
     }
 
 
@@ -55,10 +66,27 @@ class PressureLevelRadianceOperator:
     with Gaussian vertical weighting functions and bilinear horizontal sampling.
     """
 
-    def __init__(self, domain: EastAsiaDomain, spec: RealAtmosphereSpec) -> None:
+    def __init__(
+        self,
+        domain: EastAsiaDomain,
+        spec: RealAtmosphereSpec,
+        normalization_mean: torch.Tensor | None = None,
+        normalization_std: torch.Tensor | None = None,
+    ) -> None:
         self.domain = domain
         self.spec = spec
         self.levels = torch.tensor(spec.pressure_levels_hpa, dtype=torch.float32)
+        if (normalization_mean is None) != (normalization_std is None):
+            raise ValueError("normalization_mean and normalization_std must be provided together.")
+        self.normalization_mean = normalization_mean
+        self.normalization_std = normalization_std
+
+    def physical_state(self, state: torch.Tensor) -> torch.Tensor:
+        if self.normalization_mean is None or self.normalization_std is None:
+            return state
+        mean = self.normalization_mean.to(device=state.device, dtype=state.dtype)
+        std = self.normalization_std.to(device=state.device, dtype=state.dtype).clamp_min(1e-6)
+        return state * std + mean
 
     def _profile(self, state: torch.Tensor, variable: str) -> torch.Tensor:
         nlev = len(self.spec.pressure_levels_hpa)
@@ -73,6 +101,7 @@ class PressureLevelRadianceOperator:
         return w / w.sum(dim=1, keepdim=True).clamp_min(1e-6)
 
     def observe_grid(self, state: torch.Tensor, channel_set: RealSatelliteChannelSet) -> torch.Tensor:
+        state = self.physical_state(state)
         profile = self._profile(state, channel_set.variable)
         weights = self._weights(channel_set, state.device, state.dtype)
         radiance = torch.einsum("cl,blyx->bcyx", weights, profile)
@@ -96,4 +125,3 @@ class PressureLevelRadianceOperator:
         sample_grid = sample_grid.expand(grid_values.shape[0], -1, -1, -1)
         sampled = F.grid_sample(grid_values, sample_grid, mode="bilinear", align_corners=True)
         return sampled[..., 0]
-

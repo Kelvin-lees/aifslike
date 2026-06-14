@@ -95,6 +95,16 @@ class RegionalAIFS(nn.Module):
         return torch.stack(states, dim=1)
 
     def differentiable_rollout(self, initial_history: torch.Tensor, steps: int) -> torch.Tensor:
+        if steps < 0:
+            raise ValueError("steps must be non-negative.")
+        if steps == 0:
+            return initial_history.new_empty(
+                initial_history.shape[0],
+                0,
+                self.variables,
+                self.grid.ny,
+                self.grid.nx,
+            )
         states = []
         history = initial_history
         for _ in range(steps):

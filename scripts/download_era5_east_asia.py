@@ -249,11 +249,35 @@ def merge_to_zarr(args: argparse.Namespace) -> None:
         parts.append(xr.open_mfdataset(surface_files, combine="by_coords"))
     ds = xr.merge(parts) if len(parts) > 1 else parts[0]
 
-    ds = ds.astype("float32")
-    if "sst" in ds.data_vars:
-        ds["sst"] = ds["sst"].fillna(0.0)
+    renames = {}
+    if "valid_time" in ds.dims and "time" not in ds.dims:
+        renames["valid_time"] = "time"
+    if "pressure_level" in ds.dims and "level" not in ds.dims:
+        renames["pressure_level"] = "level"
+    if renames:
+        print(f"[zarr] renaming dims: {renames}")
+        ds = ds.rename(renames)
 
-    chunks: dict[str, int] = {"time": 24}
+    # Recent dates can be served as preliminary ERA5T. The CDS API may expose
+    # this as an `expver` dimension (e.g. 1=final ERA5, 5=ERA5T) whose members
+    # are NaN-padded over disjoint time spans. Collapse it by preferring the
+    # real (non-NaN) value at each point so a recent/held-out month merges
+    # cleanly regardless of field sign.
+    if "expver" in ds.dims:
+        print(f"[zarr] collapsing expver dimension {list(ds['expver'].values)} (ERA5/ERA5T)")
+        members = [ds.isel(expver=i) for i in range(ds.sizes["expver"])]
+        ds = members[0]
+        for member in members[1:]:
+            ds = ds.combine_first(member)
+
+    for aux in ("number", "expver", "surface"):
+        if aux in ds.coords:
+            ds = ds.drop_vars(aux, errors="ignore")
+
+    ds = ds.astype("float32")
+    chunks: dict[str, int] = {}
+    if "time" in ds.dims:
+        chunks["time"] = 24
     if "level" in ds.dims:
         chunks["level"] = -1
     if "latitude" in ds.dims:

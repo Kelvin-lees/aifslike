@@ -75,15 +75,18 @@ def main() -> None:
     # truth shape: [1, history + window_steps, C, Y, X]; analysis target is truth[:, spec.history - 1]
 
     background_history = truth[:, : spec.history].clone()
-    background_history[:, -1] = background_history[:, -1] + args.background_noise * torch.randn_like(
-        background_history[:, -1]
+    state_mask = dataset.loss_mask.to(device=device, dtype=truth.dtype).unsqueeze(0)
+    background_history[:, -1] = background_history[:, -1] + state_mask * (
+        args.background_noise * torch.randn_like(background_history[:, -1])
     )
+    boundaries = truth[:, spec.history : spec.history + args.window_steps].detach()
 
-    model = RealRegionalAIFS(domain, spec, hidden=args.hidden).to(device)
+    model_config = ckpt.get("model_config", {"hidden": args.hidden})
+    model = RealRegionalAIFS(domain, spec, **model_config).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
-    operator = PressureLevelRadianceOperator(domain, spec)
+    operator = PressureLevelRadianceOperator(domain, spec, stats.mean, stats.std)
     channel_sets = default_real_channel_sets()
     selected = [channel_sets[name] for name in args.instruments]
     if not selected:
@@ -119,12 +122,14 @@ def main() -> None:
 
     truth_x0 = truth[:, spec.history - 1]
     background_x0 = background_history[:, -1]
-    xb_rmse = torch.sqrt(torch.mean((background_x0 - truth_x0) ** 2)).item()
+    xb_rmse = torch.sqrt(
+        torch.sum(state_mask * (background_x0 - truth_x0) ** 2) / state_mask.sum()
+    ).item()
 
     analysis, costs = real_fourdvar_optimize(
         model=model,
         background_history=background_history,
-        boundaries=None,
+        boundaries=boundaries,
         observations=observations,
         radiance_operator=operator,
         background_std=background_std,
@@ -132,11 +137,11 @@ def main() -> None:
         lr=args.lr,
     )
 
-    xa_rmse = torch.sqrt(torch.mean((analysis - truth_x0) ** 2)).item()
+    xa_rmse = torch.sqrt(torch.sum(state_mask * (analysis - truth_x0) ** 2) / state_mask.sum()).item()
     print(f"window_steps={args.window_steps} instruments={','.join(args.instruments)} obs_points={args.obs_points}")
     print(f"background_rmse={xb_rmse:.4f}")
     print(f"analysis_rmse={xa_rmse:.4f}")
-    print(f"initial_cost={costs[0]:.4f} final_cost={costs[-1]:.4f}")
+    print(f"initial_cost={costs[0]:.4f} final_cost={costs[-1]:.4f} iterations={len(costs) - 1}")
 
     if args.save_analysis:
         torch.save(

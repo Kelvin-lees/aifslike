@@ -39,7 +39,7 @@ class RealAtmosphereSpec:
     upper_air_variables: tuple[str, ...]
     surface_variables: tuple[str, ...]
     history: int = 2
-    dt_hours: int = 6
+    dt_hours: int = 1
 
     @property
     def upper_air_channels(self) -> int:
@@ -74,4 +74,3 @@ def east_asia_025_spec() -> tuple[EastAsiaDomain, RealAtmosphereSpec]:
             surface_variables=("t2m", "d2m", "u10", "v10", "msl", "sp", "tcwv", "sst"),
         ),
     )
-

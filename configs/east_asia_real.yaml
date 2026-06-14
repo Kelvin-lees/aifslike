@@ -13,7 +13,7 @@ state:
   surface_variables: [t2m, d2m, u10, v10, msl, sp, tcwv, sst]
   diagnostic_variables: [tp6h]
   history: 2
-  dt_hours: 6
+  dt_hours: 1
 
 forcing:
   use_lateral_boundary: true
@@ -23,8 +23,10 @@ forcing:
 
 model:
   hidden: 96
-  processor_blocks: 10
-  dilation_cycle: [1, 2, 4, 8]
+  architecture: grid_mesh_aifs
+  processor_blocks: 8
+  mesh_stride: 4
+  mesh_levels: 2
   dropout: 0.05
   predict_increment: true
   boundary_blend_width: 8
@@ -43,4 +45,3 @@ assimilation:
   observation_error_std: 1.0
   optimizer: lbfgs
   max_outer_steps: 60
-
