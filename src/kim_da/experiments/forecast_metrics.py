@@ -3,6 +3,10 @@
 Initialize from ERA5 analysis at a chosen date, roll out the model hourly, and
 plot RMSE & Bias vs lead time for one or more sub-regions on the same figure.
 Default compares the Korean Peninsula against the full East Asia domain.
+
+Dependencies: Python 3.9+; torch, numpy, matplotlib, xarray, and a Zarr backend.
+External commands/modules: none. Preflight: ``python3 -c "import torch,xarray"``.
+Example: ``python3 -m kim_da.experiments.forecast_metrics --help``.
 """
 from __future__ import annotations
 
@@ -16,7 +20,12 @@ import numpy as np
 import torch
 
 from kim_da.real_world import (
-    AnalysisDataset, NormalizationStats, RealRegionalAIFS, east_asia_025_spec,
+    AnalysisDataset,
+    NormalizationStats,
+    PersistenceBoundaryProvider,
+    SequenceBoundaryProvider,
+    build_real_aifs,
+    east_asia_025_spec,
 )
 
 REGIONS = {
@@ -54,6 +63,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lon-max", type=float, default=None)
     p.add_argument("--output-dir", type=Path, default=Path("./forecasts"))
     p.add_argument("--hidden", type=int, default=96)
+    p.add_argument(
+        "--boundary-source",
+        choices=("persistence", "oracle"),
+        default="persistence",
+        help="Lateral boundary source; oracle uses future analysis and is not operational skill.",
+    )
     return p.parse_args()
 
 
@@ -170,11 +185,22 @@ def main() -> None:
     history = torch.stack(history_states, dim=0).unsqueeze(0).to(device)
 
     model_config = ckpt.get("model_config", {"hidden": args.hidden})
-    model = RealRegionalAIFS(domain, spec, **model_config).to(device)
+    model = build_real_aifs(domain, spec, model_config).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
+    if args.boundary_source == "oracle":
+        boundary_states = [dataset._read_state(init_idx + step) for step in range(1, max_steps + 1)]
+        boundary_provider = SequenceBoundaryProvider(
+            torch.stack(boundary_states, dim=0).unsqueeze(0).to(device),
+            source="era5-oracle",
+        )
+    else:
+        boundary_provider = PersistenceBoundaryProvider()
+    print(f"boundary source: {args.boundary_source}")
     with torch.no_grad():
-        forecast = model.differentiable_rollout(history, max_steps)
+        forecast = model.differentiable_rollout(
+            history, max_steps, boundary_provider=boundary_provider
+        )
 
     lead_hours_list = list(range(dt_hours, args.max_lead_hours + 1, dt_hours))
 

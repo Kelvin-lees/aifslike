@@ -4,32 +4,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from kim_da.graph import GraphBuffers, GraphDefinition, GraphMessagePassingBlock
+
 from .grid import RegionalGrid
 
 
-class ConvMessageBlock(nn.Module):
-    """Local message-passing block using a stencil convolution."""
-
-    def __init__(self, hidden: int, layers: int = 2) -> None:
-        super().__init__()
-        blocks: list[nn.Module] = []
-        for _ in range(layers):
-            blocks.extend(
-                [
-                    nn.Conv2d(hidden, hidden, kernel_size=3, padding=1, padding_mode="replicate"),
-                    nn.GELU(),
-                    nn.Conv2d(hidden, hidden, kernel_size=1),
-                ]
-            )
-        self.net = nn.Sequential(*blocks)
-        self.norm = nn.GroupNorm(num_groups=8 if hidden % 8 == 0 else 1, num_channels=hidden)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.norm(x + self.net(x))
-
-
 class RegionalAIFS(nn.Module):
-    """Small regional AIFS-like model for MacBook-scale experiments.
+    """Small explicit-graph regional GNN for MacBook-scale experiments.
 
     Input shape is `[batch, history, variables, ny, nx]`. The model predicts the
     next state with shape `[batch, variables, ny, nx]`.
@@ -50,6 +31,8 @@ class RegionalAIFS(nn.Module):
         self.history = history
         self.static_channels = 6
         input_channels = variables * history + self.static_channels
+        definition = GraphDefinition.regional_multiscale((grid.ny, grid.nx), 1, 1)
+        self.graph = GraphBuffers(definition)
 
         self.encoder = nn.Sequential(
             nn.Conv2d(input_channels, hidden, kernel_size=1),
@@ -57,7 +40,10 @@ class RegionalAIFS(nn.Module):
             nn.Conv2d(hidden, hidden, kernel_size=1),
         )
         self.processor = nn.ModuleList(
-            [ConvMessageBlock(hidden, layers=processor_layers) for _ in range(message_passing_steps)]
+            [
+                GraphMessagePassingBlock(hidden)
+                for _ in range(message_passing_steps * processor_layers)
+            ]
         )
         self.decoder = nn.Sequential(
             nn.GELU(),
@@ -78,9 +64,10 @@ class RegionalAIFS(nn.Module):
 
         static = self.grid.static_features(device=x.device).unsqueeze(0).expand(batch, -1, -1, -1)
         features = torch.cat([x.reshape(batch, history * variables, ny, nx), static], dim=1)
-        h = self.encoder(features)
+        h = self.encoder(features).flatten(2).transpose(1, 2)
         for block in self.processor:
-            h = block(h)
+            h = block(h, self.graph.mesh_edge_index, self.graph.mesh_edge_attr)
+        h = h.transpose(1, 2).reshape(batch, -1, ny, nx)
         increment = self.decoder(h)
         return x[:, -1] + increment
 

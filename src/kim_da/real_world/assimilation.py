@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 
-from .model import RealRegionalAIFS
+from .background_error import BackgroundErrorTransform
+from .factory import RealAIFSModel
 from .radiance import PressureLevelRadianceOperator, RealSatelliteChannelSet
 
 
@@ -22,6 +24,13 @@ class FourDVarCost:
     total: torch.Tensor
     background: torch.Tensor
     observation: torch.Tensor
+
+
+@dataclass(frozen=True)
+class FourDVarOptimizationResult:
+    analysis: torch.Tensor
+    control: torch.Tensor
+    costs: list[float]
 
 
 def _validate_observation(obs: RealRadianceBatch, states: torch.Tensor) -> None:
@@ -47,8 +56,15 @@ def real_observation_cost(
     states: torch.Tensor,
     observations: list[RealRadianceBatch],
     operator: PressureLevelRadianceOperator,
+    reduction: Literal["mean", "sum"] = "mean",
 ) -> torch.Tensor:
-    """Return mean scalar-observation cost, preserving observation-count weighting."""
+    """Return the scalar-observation cost with an explicit reduction.
+
+    ``sum`` is the conventional Bayesian 4D-Var objective. ``mean`` is retained
+    for backwards compatibility and for scale-independent diagnostics.
+    """
+    if reduction not in {"mean", "sum"}:
+        raise ValueError("reduction must be 'mean' or 'sum'.")
     total = torch.zeros((), device=states.device, dtype=states.dtype)
     count = 0
     for obs in observations:
@@ -59,11 +75,11 @@ def real_observation_cost(
         residual = (hx - values) / err
         total = total + 0.5 * torch.sum(residual**2)
         count += residual.numel()
-    return total / max(count, 1)
+    return total if reduction == "sum" else total / max(count, 1)
 
 
 def real_fourdvar_cost(
-    model: RealRegionalAIFS,
+    model: RealAIFSModel,
     control_state: torch.Tensor,
     background_state: torch.Tensor,
     fixed_previous: torch.Tensor,
@@ -72,11 +88,18 @@ def real_fourdvar_cost(
     radiance_operator: PressureLevelRadianceOperator,
     background_std: torch.Tensor,
     control_mask: torch.Tensor | None = None,
+    cost_reduction: Literal["mean", "sum"] = "mean",
+    background_transform: BackgroundErrorTransform | None = None,
 ) -> tuple[torch.Tensor, FourDVarCost]:
     """Build the differentiable 4D-Var state trajectory and objective."""
     if control_mask is None:
         control_mask = torch.ones_like(control_state)
-    x0 = background_state + control_mask * control_state
+    masked_control = control_mask * control_state
+    if background_transform is None:
+        increment = masked_control
+    else:
+        increment = control_mask * background_transform(masked_control)
+    x0 = background_state + increment
     window_steps = max((obs.time_index for obs in observations), default=0)
     if boundaries is not None:
         if boundaries.ndim != 5 or boundaries.shape[1] < window_steps:
@@ -88,13 +111,27 @@ def real_fourdvar_cost(
     forecast = model.differentiable_rollout(initial_history, window_steps, boundaries=boundaries)
     states = torch.cat([x0[:, None], forecast], dim=1)
     bstd = background_std.to(device=x0.device, dtype=x0.dtype).clamp_min(1e-6)
-    jb = 0.5 * torch.mean(((x0 - background_state) / bstd) ** 2)
-    jo = real_observation_cost(states, observations, radiance_operator)
+    if background_transform is None:
+        normalized_increment = ((x0 - background_state) / bstd) ** 2
+    else:
+        normalized_increment = masked_control**2
+    if cost_reduction == "sum":
+        jb = 0.5 * torch.sum(normalized_increment)
+    elif cost_reduction == "mean":
+        jb = 0.5 * torch.mean(normalized_increment)
+    else:
+        raise ValueError("cost_reduction must be 'mean' or 'sum'.")
+    jo = real_observation_cost(
+        states,
+        observations,
+        radiance_operator,
+        reduction=cost_reduction,
+    )
     costs = FourDVarCost(total=jb + jo, background=jb, observation=jo)
     return states, costs
 
 
-def _default_control_mask(model: RealRegionalAIFS, state: torch.Tensor) -> torch.Tensor:
+def _default_control_mask(model: RealAIFSModel, state: torch.Tensor) -> torch.Tensor:
     mask = torch.ones_like(state)
     if "sst" in model.spec.surface_variables:
         sst_idx = model.spec.upper_air_channels + model.spec.surface_variables.index("sst")
@@ -102,8 +139,8 @@ def _default_control_mask(model: RealRegionalAIFS, state: torch.Tensor) -> torch
     return mask
 
 
-def real_fourdvar_optimize(
-    model: RealRegionalAIFS,
+def real_fourdvar_optimize_result(
+    model: RealAIFSModel,
     background_history: torch.Tensor,
     boundaries: torch.Tensor | None,
     observations: list[RealRadianceBatch],
@@ -113,7 +150,9 @@ def real_fourdvar_optimize(
     lr: float = 0.08,
     control_mask: torch.Tensor | None = None,
     tolerance: float = 1e-7,
-) -> tuple[torch.Tensor, list[float]]:
+    cost_reduction: Literal["mean", "sum"] = "mean",
+    background_transform: BackgroundErrorTransform | None = None,
+) -> FourDVarOptimizationResult:
     """Optimize the initial normalized state through the frozen AIFS forecast model."""
     if background_history.ndim != 5:
         raise ValueError("background_history must have shape [batch, history, channels, ny, nx].")
@@ -143,6 +182,8 @@ def real_fourdvar_optimize(
             radiance_operator=radiance_operator,
             background_std=background_std,
             control_mask=mask,
+            cost_reduction=cost_reduction,
+            background_transform=background_transform,
         )
         return components
 
@@ -162,10 +203,47 @@ def real_fourdvar_optimize(
             costs.append(current)
             if abs(costs[-2] - costs[-1]) <= tolerance * max(1.0, abs(costs[-2])):
                 break
-        analysis = xb0 + mask * control.detach()
+        final_control = control.detach()
+        if background_transform is None:
+            increment = mask * final_control
+        else:
+            increment = mask * background_transform(mask * final_control)
+        analysis = xb0 + increment
     finally:
         for parameter, requires_grad in zip(model.parameters(), parameter_flags):
             parameter.requires_grad_(requires_grad)
             parameter.grad = None
         model.train(was_training)
-    return analysis, costs
+    return FourDVarOptimizationResult(analysis=analysis, control=final_control, costs=costs)
+
+
+def real_fourdvar_optimize(
+    model: RealAIFSModel,
+    background_history: torch.Tensor,
+    boundaries: torch.Tensor | None,
+    observations: list[RealRadianceBatch],
+    radiance_operator: PressureLevelRadianceOperator,
+    background_std: torch.Tensor,
+    outer_steps: int = 60,
+    lr: float = 0.08,
+    control_mask: torch.Tensor | None = None,
+    tolerance: float = 1e-7,
+    cost_reduction: Literal["mean", "sum"] = "mean",
+    background_transform: BackgroundErrorTransform | None = None,
+) -> tuple[torch.Tensor, list[float]]:
+    """Optimize 4D-Var while preserving the historical tuple return API."""
+    result = real_fourdvar_optimize_result(
+        model=model,
+        background_history=background_history,
+        boundaries=boundaries,
+        observations=observations,
+        radiance_operator=radiance_operator,
+        background_std=background_std,
+        outer_steps=outer_steps,
+        lr=lr,
+        control_mask=control_mask,
+        tolerance=tolerance,
+        cost_reduction=cost_reduction,
+        background_transform=background_transform,
+    )
+    return result.analysis, result.costs
