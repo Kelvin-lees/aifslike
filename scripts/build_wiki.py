@@ -238,7 +238,9 @@ def derive_milestones() -> list[dict]:
 
     z2024 = zarr_time_range(ROOT / "east_asia_1h_2024.zarr")
     z2025 = zarr_time_range(ROOT / "east_asia_1h_2025.zarr")
-    z2026 = zarr_time_range(ROOT / "east_asia_1h_2026_05.zarr")
+    # 2026-01..08 now lives in one store; the per-period zarr (…_05, …_0104,
+    # …_0607) were merged into it and removed.
+    z2026 = zarr_time_range(ROOT / "east_asia_1h_2026.zarr")
     model_py = ROOT / "src/kim_da/real_world/model.py"
     train_py = ROOT / "src/kim_da/experiments/train_real.py"
     fc2 = RDPS2 / "forecasts"
@@ -252,7 +254,7 @@ def derive_milestones() -> list[dict]:
          f"{z2024['start']}~{z2024['end']} ({z2024['steps']}h)" if z2024 else "미발견"),
         ("ERA5 2025 다운로드 + zarr", zdone(z2025, 8760),
          f"{z2025['start']}~{z2025['end']} ({z2025['steps']}h)" if z2025 else "미발견"),
-        ("ERA5 2026-05 held-out 다운로드 + zarr", zdone(z2026, 744),
+        ("ERA5 2026 (1~8월) 다운로드 + zarr", zdone(z2026, 5480),
          f"{z2026['start']}~{z2026['end']} ({z2026['steps']}h) · ERA5T" if z2026 else "미발견"),
         ("다중연도 zarr 로더 (시간 gap 필터)",
          "done" if file_contains(ROOT / "src/kim_da/real_world/dataset.py", "valid_starts") else "pending",
