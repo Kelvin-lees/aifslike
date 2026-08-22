@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Run one 6-hour download window every night at 23:00.
+
+  The window is a no-op if another window is still running (the script has a
+  single-instance guard), and the Python downloader skips files that already
+  exist, so nightly runs simply continue where the previous one stopped.
+
+  Install:
+    cp scripts/com.lees.era5download.plist ~/Library/LaunchAgents/
+    launchctl load  ~/Library/LaunchAgents/com.lees.era5download.plist
+  Run it once right now (test):
+    launchctl start com.lees.era5download
+  Stop / uninstall:
+    launchctl unload ~/Library/LaunchAgents/com.lees.era5download.plist
+
+  Note: launchd only fires while the Mac is awake or wakes for it. Pair with
+  `sudo pmset repeat wakeorpower MTWRFSU 22:55:00` so the machine wakes up
+  five minutes before the window starts.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lees.era5download</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/lees/nwp/rdps/scripts/download_era5_windowed.sh</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MAX_HOURS</key>
+        <string>6</string>
+        <key>MONTHS</key>
+        <string>1 2 3 4</string>
+        <!-- HOME is required: ~/.cdsapirc and the pip --user site-packages
+             that hold cdsapi/xarray/zarr are both resolved from it. -->
+        <key>HOME</key>
+        <string>/Users/lees</string>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/lees/nwp/rdps</string>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>23</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Users/lees/nwp/rdps/era5_launchd.out</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/lees/nwp/rdps/era5_launchd.err</string>
+
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>
