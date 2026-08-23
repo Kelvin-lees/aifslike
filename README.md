@@ -1,12 +1,19 @@
 # Regional AIFS Prototype for Local Research
 
+> **Canonical repository:** `/Users/lees/nwp/rdps` is the maintained project.
+> The sibling `rdps2` directory is a historical working copy. Its compatible
+> 3-year/20k checkpoint and validation logs have been consolidated under
+> `artifacts/three_year_20k/`. See
+> [`docs/consolidation_report.md`](docs/consolidation_report.md) before starting
+> new training or assimilation work.
+
 This repository contains a MacBook-scale prototype for a regional AIFS-like model
 and differentiable 4D-Var satellite data assimilation experiments.
 
 The implementation is intentionally small:
 
-- `regional_aifs`: a lightweight graph/message-passing forecast model on a
-  limited-area latitude-longitude grid.
+- `regional_aifs`: a lightweight explicit-edge graph/message-passing forecast
+  model on a limited-area latitude-longitude grid.
 - `obs`: differentiable microwave/IR-style radiance observation operators for
   AMSU-A, MHS, and IASI-like channels.
 - `assimilation`: an autograd 4D-Var loop that optimizes the initial state.
@@ -23,6 +30,12 @@ operators.
 
 For the staged development workflow, validation gates, and remaining work, see
 [`docs/development_workflow.md`](docs/development_workflow.md).
+For the `rdps`/`rdps2` lineage comparison, current AIFS/Anemoi gap analysis, and
+the canonical next steps, see
+[`docs/consolidation_report.md`](docs/consolidation_report.md).
+For the explicit graph topology, model factory, checkpoint compatibility, and
+boundary-source contract, see
+[`docs/explicit_graph_architecture.md`](docs/explicit_graph_architecture.md).
 For the corrected automatic-differentiation 4D-Var implementation and checks,
 see [`docs/autograd_4dvar.md`](docs/autograd_4dvar.md).
 For direct L1B radiance assimilation preprocessing and the RTTOV 14 integration

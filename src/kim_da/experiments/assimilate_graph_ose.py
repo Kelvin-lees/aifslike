@@ -41,7 +41,7 @@ from kim_da.real_world.assimilation import (
 from kim_da.real_world.background_error import ForecastErrorBackgroundTransform
 from kim_da.real_world.config import RealAtmosphereSpec
 from kim_da.real_world.factory import EXPLICIT_GRAPH_ARCHITECTURE, build_real_aifs
-from kim_da.real_world.radiance import default_real_channel_sets
+from kim_da.real_world.radiance import RealSatelliteChannelSet, default_real_channel_sets
 
 
 def parse_args() -> argparse.Namespace:
@@ -68,7 +68,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--outer-steps", type=int, default=5)
     parser.add_argument("--lr", type=float, default=0.25)
     parser.add_argument("--obs-points", type=int, default=100)
+    parser.add_argument(
+        "--validation-obs-points",
+        type=int,
+        default=0,
+        help=(
+            "Additional disjoint proxy-observation locations per time used only "
+            "for independent O-B/O-A diagnostics."
+        ),
+    )
     parser.add_argument("--instrument", default="amsua")
+    parser.add_argument("--case-id", default=None)
+    parser.add_argument(
+        "--evaluation-role",
+        choices=("development", "independent_test", "legacy_mixed", "unspecified"),
+        default="unspecified",
+    )
     parser.add_argument(
         "--control-variables",
         nargs="+",
@@ -166,15 +181,153 @@ def masked_rmse(error: torch.Tensor, mask: torch.Tensor) -> float:
     return float(torch.sqrt(torch.sum(expanded_mask * error.square()) / denominator).cpu())
 
 
+def masked_bias(error: torch.Tensor, mask: torch.Tensor) -> float:
+    expanded_mask = mask.expand_as(error)
+    denominator = expanded_mask.sum().clamp_min(1.0)
+    return float((torch.sum(expanded_mask * error) / denominator).cpu())
+
+
+def variable_channel_groups(spec: RealAtmosphereSpec) -> dict[str, list[int]]:
+    """Return prognostic channel indices grouped by physical variable."""
+    groups: dict[str, list[int]] = {}
+    nlev = len(spec.pressure_levels_hpa)
+    for variable_index, variable in enumerate(spec.upper_air_variables):
+        start = variable_index * nlev
+        groups[variable] = list(range(start, start + nlev))
+    for variable_index, variable in enumerate(spec.surface_variables):
+        groups[variable] = [spec.upper_air_channels + variable_index]
+    return groups
+
+
+def make_proxy_observations(
+    truth_states: torch.Tensor,
+    *,
+    window_steps: int,
+    channel_set: RealSatelliteChannelSet,
+    latlon: torch.Tensor,
+    error_std: torch.Tensor,
+    operator: PressureLevelRadianceOperator,
+    noise_scale: float,
+) -> list[RealRadianceBatch]:
+    """Generate a fixed-location proxy-observation sequence from truth states."""
+    observations: list[RealRadianceBatch] = []
+    for time_index in range(window_steps + 1):
+        with torch.no_grad():
+            values = operator.observe_points(truth_states[:, time_index], channel_set, latlon)
+            if noise_scale:
+                noise = error_std.view(1, -1, 1) * torch.randn_like(values)
+                values = values + noise_scale * noise
+        observations.append(
+            RealRadianceBatch(
+                time_index=time_index,
+                channel_set=channel_set,
+                latlon=latlon,
+                values=values.detach(),
+                error_std=error_std,
+            )
+        )
+    return observations
+
+
+def _departure_summary(
+    o_minus_b: torch.Tensor,
+    o_minus_a: torch.Tensor,
+    error_std: torch.Tensor,
+) -> dict[str, float]:
+    normalized_b = o_minus_b / error_std
+    normalized_a = o_minus_a / error_std
+    background_rms = torch.sqrt(torch.mean(normalized_b.square()))
+    analysis_rms = torch.sqrt(torch.mean(normalized_a.square()))
+    return {
+        "o_minus_b_bias": float(o_minus_b.mean().cpu()),
+        "o_minus_a_bias": float(o_minus_a.mean().cpu()),
+        "o_minus_b_rmse": float(torch.sqrt(torch.mean(o_minus_b.square())).cpu()),
+        "o_minus_a_rmse": float(torch.sqrt(torch.mean(o_minus_a.square())).cpu()),
+        "o_minus_b_normalized_rms": float(background_rms.cpu()),
+        "o_minus_a_normalized_rms": float(analysis_rms.cpu()),
+        "normalized_rms_improvement_percent": float(
+            (100.0 * (background_rms - analysis_rms) / background_rms.clamp_min(1e-12)).cpu()
+        ),
+    }
+
+
+def observation_departure_diagnostics(
+    background_states: torch.Tensor,
+    analysis_states: torch.Tensor,
+    observations: list[RealRadianceBatch],
+    operator: PressureLevelRadianceOperator,
+) -> dict[str, object] | None:
+    """Return paired O-B/O-A diagnostics without adding observations to the cost."""
+    if not observations:
+        return None
+    background_departures: list[torch.Tensor] = []
+    analysis_departures: list[torch.Tensor] = []
+    errors: list[torch.Tensor] = []
+    by_time: list[dict[str, object]] = []
+    for observation in observations:
+        with torch.no_grad():
+            background_hx = operator.observe_points(
+                background_states[:, observation.time_index],
+                observation.channel_set,
+                observation.latlon,
+            )
+            analysis_hx = operator.observe_points(
+                analysis_states[:, observation.time_index],
+                observation.channel_set,
+                observation.latlon,
+            )
+            values = observation.values.to(background_hx)
+            error = observation.error_std.to(background_hx).view(1, -1, 1).expand_as(values)
+            o_minus_b = values - background_hx
+            o_minus_a = values - analysis_hx
+        background_departures.append(o_minus_b)
+        analysis_departures.append(o_minus_a)
+        errors.append(error)
+        by_time.append(
+            {
+                "time_index": observation.time_index,
+                "scalar_observations": int(values.numel()),
+                **_departure_summary(o_minus_b, o_minus_a, error),
+            }
+        )
+
+    all_background = torch.cat(background_departures, dim=2)
+    all_analysis = torch.cat(analysis_departures, dim=2)
+    all_errors = torch.cat(errors, dim=2)
+    channel_names = observations[0].channel_set.channels
+    by_channel = {
+        str(channel): {
+            "scalar_observations": int(all_background[:, index].numel()),
+            **_departure_summary(
+                all_background[:, index],
+                all_analysis[:, index],
+                all_errors[:, index],
+            ),
+        }
+        for index, channel in enumerate(channel_names)
+    }
+    return {
+        "scalar_observations": int(all_background.numel()),
+        "aggregate": _departure_summary(all_background, all_analysis, all_errors),
+        "by_time": by_time,
+        "by_channel": by_channel,
+    }
+
+
 def trajectory_metrics(
     background_states: torch.Tensor,
     analysis_states: torch.Tensor,
     truth_states: torch.Tensor,
     loss_mask: torch.Tensor,
     variable_indices: list[int],
-) -> list[dict[str, float]]:
-    rows: list[dict[str, float]] = []
+    variable_groups: dict[str, list[int]],
+    channel_scale: torch.Tensor,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
     variable_mask = loss_mask[:, variable_indices]
+    physical_scale = channel_scale.to(
+        device=truth_states.device, dtype=truth_states.dtype
+    ).reshape(1, 1, -1, 1, 1)
     for lead in range(truth_states.shape[1]):
         background_error = background_states[:, lead] - truth_states[:, lead]
         analysis_error = analysis_states[:, lead] - truth_states[:, lead]
@@ -184,6 +337,29 @@ def trajectory_metrics(
             background_error[:, variable_indices], variable_mask
         )
         analysis_variable_rmse = masked_rmse(analysis_error[:, variable_indices], variable_mask)
+        per_variable: dict[str, dict[str, float]] = {}
+        for variable, indices in variable_groups.items():
+            mask = loss_mask[:, indices]
+            background_normalized = background_error[:, indices]
+            analysis_normalized = analysis_error[:, indices]
+            scale = physical_scale[:, :, indices, :, :][:, 0]
+            background_physical = background_normalized * scale
+            analysis_physical = analysis_normalized * scale
+            background_variable = masked_rmse(background_normalized, mask)
+            analysis_variable = masked_rmse(analysis_normalized, mask)
+            per_variable[variable] = {
+                "background_rmse_normalized": background_variable,
+                "analysis_rmse_normalized": analysis_variable,
+                "impact_percent": 100.0
+                * (background_variable - analysis_variable)
+                / max(background_variable, 1e-12),
+                "background_bias_normalized": masked_bias(background_normalized, mask),
+                "analysis_bias_normalized": masked_bias(analysis_normalized, mask),
+                "background_rmse_physical": masked_rmse(background_physical, mask),
+                "analysis_rmse_physical": masked_rmse(analysis_physical, mask),
+                "background_bias_physical": masked_bias(background_physical, mask),
+                "analysis_bias_physical": masked_bias(analysis_physical, mask),
+            }
         rows.append(
             {
                 "lead_hours": lead,
@@ -197,6 +373,7 @@ def trajectory_metrics(
                 "control_variable_impact_percent": 100.0
                 * (background_variable_rmse - analysis_variable_rmse)
                 / max(background_variable_rmse, 1e-12),
+                "variables": per_variable,
             }
         )
     return rows
@@ -212,6 +389,8 @@ def main() -> None:
         raise ValueError("--forecast-steps must be at least --window-steps.")
     if args.obs_points < 1:
         raise ValueError("--obs-points must be positive.")
+    if args.validation_obs_points < 0:
+        raise ValueError("--validation-obs-points cannot be negative.")
 
     torch.manual_seed(args.seed)
     device = resolve_device(args.device)
@@ -289,30 +468,35 @@ def main() -> None:
     margin = args.interior_margin_degrees
     if 2 * margin >= min(domain.lat_max - domain.lat_min, domain.lon_max - domain.lon_min):
         raise ValueError("--interior-margin-degrees is too large for the domain.")
-    latitudes = torch.empty(args.obs_points, device=device).uniform_(
+    total_points = args.obs_points + args.validation_obs_points
+    latitudes = torch.empty(total_points, device=device).uniform_(
         domain.lat_min + margin, domain.lat_max - margin
     )
-    longitudes = torch.empty(args.obs_points, device=device).uniform_(
+    longitudes = torch.empty(total_points, device=device).uniform_(
         domain.lon_min + margin, domain.lon_max - margin
     )
-    latlon = torch.stack([latitudes, longitudes], dim=1)
+    all_latlon = torch.stack([latitudes, longitudes], dim=1)
+    latlon = all_latlon[: args.obs_points]
+    validation_latlon = all_latlon[args.obs_points :]
     error_std = torch.tensor(channel_set.error_std, device=device, dtype=truth_states.dtype)
-    observations: list[RealRadianceBatch] = []
-    for time_index in range(args.window_steps + 1):
-        with torch.no_grad():
-            values = operator.observe_points(truth_states[:, time_index], channel_set, latlon)
-            if args.observation_noise_scale:
-                noise = error_std.view(1, -1, 1) * torch.randn_like(values)
-                values = values + args.observation_noise_scale * noise
-        observations.append(
-            RealRadianceBatch(
-                time_index=time_index,
-                channel_set=channel_set,
-                latlon=latlon,
-                values=values.detach(),
-                error_std=error_std,
-            )
-        )
+    observations = make_proxy_observations(
+        truth_states,
+        window_steps=args.window_steps,
+        channel_set=channel_set,
+        latlon=latlon,
+        error_std=error_std,
+        operator=operator,
+        noise_scale=args.observation_noise_scale,
+    )
+    validation_observations = make_proxy_observations(
+        truth_states,
+        window_steps=args.window_steps,
+        channel_set=channel_set,
+        latlon=validation_latlon,
+        error_std=error_std,
+        operator=operator,
+        noise_scale=args.observation_noise_scale,
+    ) if args.validation_obs_points else []
 
     control_indices = variable_channel_indices(spec, args.control_variables)
     control_mask = torch.zeros_like(background_history[:, -1])
@@ -421,6 +605,8 @@ def main() -> None:
         truth_states,
         loss_mask,
         control_indices,
+        variable_channel_groups(spec),
+        stats.std,
     )
     scalar_observations = sum(obs.values.numel() for obs in observations)
     initial_innovation_rms = float(
@@ -429,10 +615,44 @@ def main() -> None:
     final_innovation_rms = float(
         torch.sqrt(2.0 * final_components.observation / max(scalar_observations, 1)).cpu()
     )
+    observation_departures = {
+        "assimilated": observation_departure_diagnostics(
+            background_states,
+            analysis_states,
+            observations,
+            operator,
+        ),
+        "withheld": observation_departure_diagnostics(
+            background_states,
+            analysis_states,
+            validation_observations,
+            operator,
+        ),
+    }
+    minimum_partition_separation = None
+    if args.validation_obs_points:
+        minimum_partition_separation = float(
+            torch.cdist(latlon.detach().cpu(), validation_latlon.detach().cpu()).min()
+        )
     increment = analysis - background_history[:, -1]
     controlled_increment = increment[:, control_indices]
+    increment_by_variable: dict[str, dict[str, float]] = {}
+    for variable, indices in variable_channel_groups(spec).items():
+        variable_increment = increment[:, indices]
+        physical_scale = stats.std.to(
+            device=device, dtype=variable_increment.dtype
+        )[indices]
+        physical_increment = variable_increment * physical_scale
+        increment_by_variable[variable] = {
+            "rms_normalized": float(torch.sqrt(torch.mean(variable_increment.square())).cpu()),
+            "max_abs_normalized": float(variable_increment.abs().max().cpu()),
+            "rms_physical": float(torch.sqrt(torch.mean(physical_increment.square())).cpu()),
+            "max_abs_physical": float(physical_increment.abs().max().cpu()),
+        }
     result = {
         "checkpoint": str(args.checkpoint),
+        "case_id": args.case_id,
+        "evaluation_role": args.evaluation_role,
         "architecture": model_config["architecture"],
         "data": str(args.data),
         "analysis_time": str(dataset.times[analysis_index]),
@@ -442,8 +662,20 @@ def main() -> None:
         "forecast_steps": args.forecast_steps,
         "instrument": args.instrument,
         "obs_points_per_time": args.obs_points,
+        "validation_obs_points_per_time": args.validation_obs_points,
         "scalar_observations": scalar_observations,
+        "validation_scalar_observations": sum(
+            obs.values.numel() for obs in validation_observations
+        ),
         "observation_noise_scale": args.observation_noise_scale,
+        "observation_partition": {
+            "method": "disjoint_random_spatial_locations",
+            "seed": args.seed,
+            "same_locations_reused_across_window": True,
+            "minimum_cross_partition_distance_degrees": minimum_partition_separation,
+            "withheld_used_in_cost_function": False,
+        },
+        "observation_departures": observation_departures,
         "control_variables": args.control_variables,
         "background_error": background_error_metadata,
         "controlled_state_elements": int(control_mask.sum().item()),
@@ -467,6 +699,7 @@ def main() -> None:
             "controlled_rms": float(torch.sqrt(torch.mean(controlled_increment.square())).cpu()),
             "controlled_max_abs": float(controlled_increment.abs().max().cpu()),
         },
+        "analysis_increment_by_variable": increment_by_variable,
         "metrics": metrics,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -480,6 +713,7 @@ def main() -> None:
                 "truth_states": truth_states.cpu(),
                 "control_mask": control_mask.cpu(),
                 "latlon": latlon.cpu(),
+                "validation_latlon": validation_latlon.cpu(),
                 "result": result,
             },
             args.save_tensors,
