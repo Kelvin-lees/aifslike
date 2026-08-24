@@ -4,9 +4,12 @@ from kim_da.real_world.assimilation import (
     RealRadianceBatch,
     real_fourdvar_cost,
     real_fourdvar_optimize,
+    real_fourdvar_optimize_result,
     real_observation_cost,
 )
+from kim_da.real_world.background_error import DiagonalBackgroundErrorTransform
 from kim_da.real_world.config import EastAsiaDomain, RealAtmosphereSpec
+from kim_da.real_world.explicit_graph_model import ExplicitGraphRegionalAIFS
 from kim_da.real_world.model import RealRegionalAIFS
 from kim_da.real_world.radiance import PressureLevelRadianceOperator, RealSatelliteChannelSet
 
@@ -72,6 +75,18 @@ def test_observation_cost_is_weighted_by_scalar_observation_count() -> None:
     cost = real_observation_cost(states, observations, operator)
 
     assert torch.allclose(cost, torch.tensor(1.625))
+
+
+def test_observation_cost_supports_bayesian_sum_reduction() -> None:
+    _, operator, channel, latlon = setup_case()
+    states = torch.zeros(1, 1, 1, 3, 3)
+    observation = RealRadianceBatch(
+        0, channel, latlon, torch.full((1, 1, 1), 2.0), torch.ones(1)
+    )
+
+    cost = real_observation_cost(states, [observation], operator, reduction="sum")
+
+    assert torch.allclose(cost, torch.tensor(2.0))
 
 
 def test_autograd_matches_finite_difference() -> None:
@@ -167,3 +182,90 @@ def test_initial_time_only_and_empty_observations_are_supported() -> None:
     assert initial_costs[-1] == 0.0
     assert torch.equal(empty_analysis, background[:, -1])
     assert empty_costs == [0.0, 0.0]
+
+
+def test_explicit_graph_fourdvar_backpropagates_future_observation() -> None:
+    torch.manual_seed(4)
+    domain = EastAsiaDomain(lat_min=0, lat_max=4, lon_min=0, lon_max=4, dlat=1, dlon=1)
+    spec = RealAtmosphereSpec(
+        pressure_levels_hpa=(1000,),
+        upper_air_variables=("t",),
+        surface_variables=(),
+        history=2,
+        dt_hours=1,
+    )
+    model = ExplicitGraphRegionalAIFS(
+        domain,
+        spec,
+        hidden=8,
+        processor_blocks=1,
+        mesh_stride=2,
+        mesh_levels=1,
+        dropout=0.0,
+        boundary_blend_width=0,
+    )
+    operator = PressureLevelRadianceOperator(domain, spec)
+    channel = RealSatelliteChannelSet(
+        name="test",
+        channels=("1",),
+        variable="t",
+        peak_levels_hpa=(1000,),
+        widths_hpa=(100,),
+        error_std=(1.0,),
+    )
+    background = torch.randn(1, 2, 1, 5, 5)
+    latlon = torch.tensor([[2.0, 2.0]])
+    observation = RealRadianceBatch(
+        time_index=1,
+        channel_set=channel,
+        latlon=latlon,
+        values=torch.zeros(1, 1, 1),
+        error_std=torch.ones(1),
+    )
+
+    analysis, costs = real_fourdvar_optimize(
+        model,
+        background,
+        boundaries=None,
+        observations=[observation],
+        radiance_operator=operator,
+        background_std=torch.ones(1, 1, 1),
+        outer_steps=2,
+        lr=0.5,
+        cost_reduction="sum",
+    )
+
+    assert analysis.shape == background[:, -1].shape
+    assert costs[-1] < costs[0]
+    assert all(torch.isfinite(torch.tensor(costs)))
+
+
+def test_fourdvar_accepts_preconditioned_background_transform() -> None:
+    model, operator, channel, latlon = setup_case()
+    background = torch.zeros(1, 2, 1, 3, 3)
+    background[:, -1, 0, 1, 1] = 2.0
+    observation = RealRadianceBatch(
+        time_index=0,
+        channel_set=channel,
+        latlon=latlon,
+        values=torch.zeros(1, 1, 1),
+        error_std=torch.ones(1),
+    )
+    transform = DiagonalBackgroundErrorTransform(torch.tensor([10.0]))
+
+    result = real_fourdvar_optimize_result(
+        model,
+        background,
+        boundaries=None,
+        observations=[observation],
+        radiance_operator=operator,
+        background_std=torch.ones(1, 1, 1),
+        outer_steps=5,
+        lr=0.5,
+        cost_reduction="sum",
+        background_transform=transform,
+    )
+
+    assert result.costs[-1] < result.costs[0]
+    assert abs(float(result.analysis[0, 0, 1, 1])) < 2.0
+    assert torch.count_nonzero(result.control) > 0

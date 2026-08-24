@@ -1,10 +1,16 @@
+"""Train a real-data regional forecast model.
+
+Dependencies: Python 3.9+; torch, numpy, xarray, and a NetCDF/Zarr backend.
+External commands/modules: none. Preflight: ``python3 -c "import torch,xarray"``.
+Example: ``python3 -m kim_da.experiments.train_real --data analysis.zarr``.
+"""
 import argparse
 from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
 
-from kim_da.real_world import AnalysisDataset, RealRegionalAIFS, east_asia_025_spec
+from kim_da.real_world import AnalysisDataset, build_real_aifs, east_asia_025_spec
 from kim_da.real_world.dataset import NormalizationStats, estimate_stats
 
 
@@ -24,6 +30,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--hidden", type=int, default=96)
+    parser.add_argument(
+        "--architecture",
+        choices=("explicit_graph_gnn", "legacy_grid_mesh_gnn"),
+        default="explicit_graph_gnn",
+    )
     parser.add_argument("--processor-blocks", type=int, default=8)
     parser.add_argument("--mesh-stride", type=int, default=4)
     parser.add_argument("--mesh-levels", type=int, default=2)
@@ -49,12 +60,13 @@ def main() -> None:
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     model_config = {
+        "architecture": args.architecture,
         "hidden": args.hidden,
         "processor_blocks": args.processor_blocks,
         "mesh_stride": args.mesh_stride,
         "mesh_levels": args.mesh_levels,
     }
-    model = RealRegionalAIFS(domain, spec, **model_config).to(device)
+    model = build_real_aifs(domain, spec, model_config).to(device)
     model.set_static_fields(dataset.static_fields)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
 

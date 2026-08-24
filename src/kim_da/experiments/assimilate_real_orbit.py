@@ -4,6 +4,10 @@ Same forward operator as assimilate_real.py (PressureLevelRadianceOperator) but
 observation locations come from analytical satellite orbits instead of uniform
 random points. Demonstrates how spatial/temporal sampling gaps affect 4D-Var
 performance.
+
+Dependencies: Python 3.9+; torch, numpy, xarray, and a NetCDF/Zarr backend.
+External commands/modules: none. Preflight: ``python3 -c "import torch,numpy,xarray"``.
+Example: ``python3 -m kim_da.experiments.assimilate_real_orbit --help``.
 """
 from __future__ import annotations
 
@@ -18,7 +22,7 @@ from kim_da.real_world import (
     AnalysisDataset,
     NormalizationStats,
     PressureLevelRadianceOperator,
-    RealRegionalAIFS,
+    build_real_aifs,
     east_asia_025_spec,
 )
 from kim_da.real_world.assimilation import RealRadianceBatch, real_fourdvar_optimize
@@ -147,7 +151,7 @@ def main() -> None:
     boundaries = truth[:, spec.history : spec.history + args.window_steps].detach()
 
     model_config = ckpt.get("model_config", {"hidden": args.hidden})
-    model = RealRegionalAIFS(domain, spec, **model_config).to(device)
+    model = build_real_aifs(domain, spec, model_config).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 

@@ -23,7 +23,7 @@ forcing:
 
 model:
   hidden: 96
-  architecture: grid_mesh_aifs
+  architecture: explicit_graph_gnn
   processor_blocks: 8
   mesh_stride: 4
   mesh_levels: 2
@@ -41,7 +41,15 @@ training:
 
 assimilation:
   window_steps: 4
-  background_error_std: 1.0
+  # Select `diagonal` for the historical direct-increment Jb, or
+  # `forecast_error` for delta_x=L v using the empirical NPZ below.
+  background_error:
+    type: diagonal
+    diagonal_std: 0.35
+    forecast_error_stats: forecasts/background_error/forecast_error_stats_6h.npz
+    standard_deviation_scale: 1.0
+    # null uses the per-channel length scales estimated in the NPZ.
+    horizontal_sigma_grid: null
   observation_error_std: 1.0
   optimizer: lbfgs
   max_outer_steps: 60

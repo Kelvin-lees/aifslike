@@ -1,3 +1,9 @@
+"""Run proxy-radiance 4D-Var on a real-data regional forecast checkpoint.
+
+Dependencies: Python 3.9+; torch, numpy, xarray, and a NetCDF/Zarr backend.
+External commands/modules: none. Preflight: ``python3 -c "import torch,xarray"``.
+Example: ``python3 -m kim_da.experiments.assimilate_real --help``.
+"""
 import argparse
 
 import torch
@@ -6,7 +12,7 @@ from kim_da.real_world import (
     AnalysisDataset,
     NormalizationStats,
     PressureLevelRadianceOperator,
-    RealRegionalAIFS,
+    build_real_aifs,
     east_asia_025_spec,
 )
 from kim_da.real_world.assimilation import RealRadianceBatch, real_fourdvar_optimize
@@ -82,7 +88,7 @@ def main() -> None:
     boundaries = truth[:, spec.history : spec.history + args.window_steps].detach()
 
     model_config = ckpt.get("model_config", {"hidden": args.hidden})
-    model = RealRegionalAIFS(domain, spec, **model_config).to(device)
+    model = build_real_aifs(domain, spec, model_config).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
 

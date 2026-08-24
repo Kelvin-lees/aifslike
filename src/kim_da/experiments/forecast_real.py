@@ -3,6 +3,10 @@
 Initialize from ERA5 analysis at a chosen date, roll out the model, and compare
 against ERA5 truth at several lead times. Saves per-variable PNG comparison
 plots (forecast | truth | error) and a NPZ with raw arrays.
+
+Dependencies: Python 3.9+; torch, numpy, matplotlib, xarray; cartopy is optional.
+External commands/modules: none. Preflight: ``python3 -c "import torch,xarray"``.
+Example: ``python3 -m kim_da.experiments.forecast_real --help``.
 """
 from __future__ import annotations
 
@@ -23,7 +27,12 @@ except ImportError:
     HAS_CARTOPY = False
 
 from kim_da.real_world import (
-    AnalysisDataset, NormalizationStats, RealRegionalAIFS, east_asia_025_spec,
+    AnalysisDataset,
+    NormalizationStats,
+    PersistenceBoundaryProvider,
+    SequenceBoundaryProvider,
+    build_real_aifs,
+    east_asia_025_spec,
 )
 
 
@@ -42,6 +51,12 @@ def parse_args() -> argparse.Namespace:
                    default=["z500", "t850", "q700", "msl", "t2m", "tcwv"])
     p.add_argument("--output-dir", type=Path, default=Path("./forecasts"))
     p.add_argument("--hidden", type=int, default=96, help="Must match the trained checkpoint.")
+    p.add_argument(
+        "--boundary-source",
+        choices=("persistence", "oracle"),
+        default="persistence",
+        help="Lateral boundary source; oracle uses future analysis and is not operational skill.",
+    )
     p.add_argument("--no-cartopy", action="store_true",
                    help="Skip cartopy even if available (plain lat/lon axes).")
     p.add_argument("--timeseries", action="store_true",
@@ -154,11 +169,22 @@ def main() -> None:
     history = torch.stack(history_states, dim=0).unsqueeze(0).to(device)
 
     model_config = ckpt.get("model_config", {"hidden": args.hidden})
-    model = RealRegionalAIFS(domain, spec, **model_config).to(device)
+    model = build_real_aifs(domain, spec, model_config).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
+    if args.boundary_source == "oracle":
+        boundary_states = [dataset._read_state(init_idx + step) for step in range(1, max_steps + 1)]
+        boundary_provider = SequenceBoundaryProvider(
+            torch.stack(boundary_states, dim=0).unsqueeze(0).to(device),
+            source="era5-oracle",
+        )
+    else:
+        boundary_provider = PersistenceBoundaryProvider()
+    print(f"boundary source: {args.boundary_source}")
     with torch.no_grad():
-        forecast = model.differentiable_rollout(history, max_steps)
+        forecast = model.differentiable_rollout(
+            history, max_steps, boundary_provider=boundary_provider
+        )
 
     truth = {}
     for h in args.lead_hours:

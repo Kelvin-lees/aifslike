@@ -9,3 +9,11 @@ era5_east_asia_*
 __pycache__
 *.partial
 *.concat-tmp
+.DS_Store
+*.log
+*.log.failed
+*.err
+*.out
+forecasts/
+artifacts/
+strict_split_*/

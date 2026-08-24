@@ -112,6 +112,13 @@ def parse_args() -> argparse.Namespace:
                         "Lower this if CDS keeps rejecting with 'cost limits exceeded'.")
     p.add_argument("--days-per-request", type=int, default=None,
                    help="Force a specific day chunk size per request (overrides auto).")
+    p.add_argument("--day-end", type=int, default=None,
+                   help="Only request days 1..N of each requested month. Use for the most "
+                        "recent month, which ERA5T covers only partially (~5 day lag): "
+                        "without it the trailing chunks are empty requests that CDS rejects.")
+    p.add_argument("--extra-dir", type=Path, nargs="+", default=[],
+                   help="Additional directories to include when building --zarr, so months "
+                        "downloaded into separate directories merge into one store.")
     args = p.parse_args()
     if args.pressure_only and args.surface_only:
         p.error("--pressure-only and --surface-only are mutually exclusive")
@@ -122,8 +129,11 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def _days_in_month(year: int, month: int) -> list[str]:
-    return [f"{d:02d}" for d in range(1, calendar.monthrange(year, month)[1] + 1)]
+def _days_in_month(year: int, month: int, day_end: int | None = None) -> list[str]:
+    last = calendar.monthrange(year, month)[1]
+    if day_end is not None:
+        last = min(last, day_end)
+    return [f"{d:02d}" for d in range(1, last + 1)]
 
 
 def _auto_days_per_request(time_step: str, n_vars: int, n_levels: int, max_fields: int) -> int:
@@ -131,8 +141,9 @@ def _auto_days_per_request(time_step: str, n_vars: int, n_levels: int, max_field
     return max(1, max_fields // fields_per_day)
 
 
-def _day_chunks(year: int, month: int, days_per_request: int) -> list[list[str]]:
-    days = _days_in_month(year, month)
+def _day_chunks(year: int, month: int, days_per_request: int,
+                day_end: int | None = None) -> list[list[str]]:
+    days = _days_in_month(year, month, day_end)
     if days_per_request <= 0 or days_per_request >= len(days):
         return [days]
     return [days[i:i + days_per_request] for i in range(0, len(days), days_per_request)]
@@ -183,7 +194,7 @@ def _download_one(
         print(f"[skip] {target}")
         return
 
-    chunks = _day_chunks(year, month, days_per_request)
+    chunks = _day_chunks(year, month, days_per_request, args.day_end)
     if len(chunks) == 1:
         request["day"] = chunks[0]
         _retrieve(client, dataset, request, target, args.dry_run)
@@ -235,8 +246,16 @@ def merge_to_zarr(args: argparse.Namespace) -> None:
     except ImportError as exc:
         raise SystemExit("xarray is required for --zarr; pip install xarray netcdf4 zarr dask") from exc
 
-    pressure_files = sorted(args.output_dir.glob("pressure_*.nc"))
-    surface_files = sorted(args.output_dir.glob("surface_*.nc"))
+    search_dirs = [args.output_dir, *args.extra_dir]
+    pressure_files: list[Path] = []
+    surface_files: list[Path] = []
+    for d in search_dirs:
+        p_here = sorted(d.glob("pressure_*.nc"))
+        s_here = sorted(d.glob("surface_*.nc"))
+        if len(search_dirs) > 1:
+            print(f"[zarr] {d}: {len(p_here)} pressure + {len(s_here)} surface")
+        pressure_files.extend(p_here)
+        surface_files.extend(s_here)
     if not pressure_files and not surface_files:
         print("[zarr] nothing to merge")
         return
@@ -273,6 +292,31 @@ def merge_to_zarr(args: argparse.Namespace) -> None:
     for aux in ("number", "expver", "surface"):
         if aux in ds.coords:
             ds = ds.drop_vars(aux, errors="ignore")
+
+    # ERA5T's leading edge is ragged: the newest hours land variable by variable
+    # (e.g. u/v through 08:00 while z/t/q stop at 07:00). Combining by coords
+    # then NaN-pads the trailing steps of whichever variables lag behind, so
+    # trim back to the last hour that every variable actually covers.
+    if "time" in ds.dims and ds.sizes["time"] > 1:
+        tail = min(48, ds.sizes["time"])
+        sub = ds.isel(time=slice(-tail, None))
+        complete = None
+        for var in sub.data_vars.values():
+            dims = [d for d in var.dims if d != "time"]
+            if not dims:
+                continue
+            ok = var.notnull().any(dim=dims)
+            complete = ok if complete is None else (complete & ok)
+        if complete is not None:
+            good = complete.values
+            keep = len(good)
+            while keep > 0 and not good[keep - 1]:
+                keep -= 1
+            dropped = len(good) - keep
+            if dropped:
+                ds = ds.isel(time=slice(0, ds.sizes["time"] - dropped))
+                print(f"[zarr] dropped {dropped} ragged ERA5T tail step(s); "
+                      f"store now ends at {str(ds.time.values[-1])[:16]}")
 
     ds = ds.astype("float32")
     chunks: dict[str, int] = {}

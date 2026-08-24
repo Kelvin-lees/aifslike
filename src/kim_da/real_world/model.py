@@ -4,6 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .boundary import BoundaryProvider, resolve_boundary_provider
 from .config import EastAsiaDomain, RealAtmosphereSpec
 from .static import boundary_mask, static_features
 
@@ -146,6 +147,8 @@ class RealRegionalAIFS(nn.Module):
     remain normalized tensors so the model can be used inside autograd 4D-Var.
     """
 
+    architecture = "legacy_grid_mesh_gnn"
+
     def __init__(
         self,
         domain: EastAsiaDomain,
@@ -274,6 +277,7 @@ class RealRegionalAIFS(nn.Module):
         initial_history: torch.Tensor,
         steps: int,
         boundaries: torch.Tensor | None = None,
+        boundary_provider: BoundaryProvider | None = None,
     ) -> torch.Tensor:
         if steps < 0:
             raise ValueError("steps must be non-negative.")
@@ -285,11 +289,11 @@ class RealRegionalAIFS(nn.Module):
                 self.domain.ny,
                 self.domain.nx,
             )
+        provider = resolve_boundary_provider(boundaries, boundary_provider)
         states = []
         history = initial_history
         for step in range(steps):
-            boundary = None if boundaries is None else boundaries[:, step]
-            state = self(history, boundary=boundary)
+            state = self(history, boundary=provider.for_step(step, history))
             states.append(state)
             history = torch.cat([history[:, 1:], state[:, None]], dim=1)
         return torch.stack(states, dim=1)

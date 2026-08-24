@@ -51,6 +51,9 @@ flowchart TD
 
 - [x] grid-to-mesh와 mesh-to-grid 경로 구현
 - [x] edge-conditioned multi-mesh message passing 구현
+- [x] 명시적 `edge_index`/`edge_attr` graph와 bipartite mapper 구현
+- [x] legacy/explicit architecture factory 및 checkpoint 호환성 구현
+- [x] persistence/oracle boundary provider 분리
 - [x] 경계 forcing의 내부 격자 정보 누출 제한
 - [x] land-sea mask와 surface-pressure 기반 지형고도 proxy를 mesh에 연결
 - [ ] one-step 학습에서 multi-step rollout loss로 확장

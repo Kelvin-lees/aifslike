@@ -1,6 +1,22 @@
 #!/usr/bin/env python3
 """Generate a local progress-monitoring wiki for the Regional AIFS + 4D-Var project.
 
+Dependencies:
+  Runtime:
+    - Python 3.9+
+  Python packages:
+    - optional: numpy and xarray for Zarr time-range inspection
+  External commands:
+    - du, ps, and git
+  Suggested environment modules:
+    - none for the local macOS workflow
+  Preflight checks:
+    - python3 --version
+    - command -v du && command -v ps && command -v git
+    - python3 -c "import numpy, xarray"  # optional Zarr metadata support
+  Example:
+    - python3 scripts/build_wiki.py
+
 Scans the project directory and writes a self-contained dashboard:
 
     wiki/index.html   - human-readable status dashboard (open in a browser)
@@ -27,7 +43,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WIKI = ROOT / "wiki"
-RDPS2 = ROOT.parent / "rdps2"  # sibling working copy: training + validation artifacts live here
+THREE_YEAR_BASELINE = ROOT / "artifacts" / "three_year_20k"
 
 
 # --------------------------------------------------------------------------- #
@@ -204,7 +220,11 @@ def scan() -> Scan:
         )
 
     train_log = next(
-        (p for p in (RDPS2 / "train_3yr_20k.log", ROOT / "train_3yr_20k.log", ROOT / "train_5k.log") if p.exists()),
+        (
+            p
+            for p in (THREE_YEAR_BASELINE / "training.log", ROOT / "train_5k.log")
+            if p.exists()
+        ),
         ROOT / "train_5k.log",
     )
     s.loss_curve = [list(x) for x in parse_loss_curve(train_log)]
@@ -228,8 +248,7 @@ def file_contains(path: Path, needle: str) -> bool:
 def derive_milestones() -> list[dict]:
     """Auto-detected progress checklist. status in {done, partial, pending, todo}."""
     def has(*names: str) -> bool:
-        """Exists in rdps OR the rdps2 sibling working copy (training/validation)."""
-        return exists(*names) or any((RDPS2 / n).exists() for n in names)
+        return exists(*names)
 
     def zdone(z: dict | None, full: int) -> str:
         if not z:
@@ -238,11 +257,13 @@ def derive_milestones() -> list[dict]:
 
     z2024 = zarr_time_range(ROOT / "east_asia_1h_2024.zarr")
     z2025 = zarr_time_range(ROOT / "east_asia_1h_2025.zarr")
-    z2026 = zarr_time_range(ROOT / "east_asia_1h_2026_05.zarr")
-    model_py = ROOT / "src/kim_da/real_world/model.py"
+    # 2026-01..08 now lives in one store; the per-period zarr (…_05, …_0104,
+    # …_0607) were merged into it and removed.
+    z2026 = zarr_time_range(ROOT / "east_asia_1h_2026.zarr")
     train_py = ROOT / "src/kim_da/experiments/train_real.py"
-    fc2 = RDPS2 / "forecasts"
-    ho2 = RDPS2 / "forecasts_heldout"
+    baseline_checkpoint = THREE_YEAR_BASELINE / "checkpoint.pt"
+    in_sample_log = THREE_YEAR_BASELINE / "validation_in_sample.log"
+    heldout_log = THREE_YEAR_BASELINE / "validation_heldout_2026_05.log"
 
     m = [
         ("ERA5 2023 다운로드 + zarr",
@@ -252,34 +273,33 @@ def derive_milestones() -> list[dict]:
          f"{z2024['start']}~{z2024['end']} ({z2024['steps']}h)" if z2024 else "미발견"),
         ("ERA5 2025 다운로드 + zarr", zdone(z2025, 8760),
          f"{z2025['start']}~{z2025['end']} ({z2025['steps']}h)" if z2025 else "미발견"),
-        ("ERA5 2026-05 held-out 다운로드 + zarr", zdone(z2026, 744),
+        ("ERA5 2026 (1~8월) 다운로드 + zarr", zdone(z2026, 5480),
          f"{z2026['start']}~{z2026['end']} ({z2026['steps']}h) · ERA5T" if z2026 else "미발견"),
         ("다중연도 zarr 로더 (시간 gap 필터)",
          "done" if file_contains(ROOT / "src/kim_da/real_world/dataset.py", "valid_starts") else "pending",
          "AnalysisDataset 다중경로 · 26304h 연속(갭0)"),
         ("grid-mesh AIFS 아키텍처",
-         "done" if file_contains(model_py, "MultiMeshProcessor") else "pending",
-         "MeshGraphBlock(8-이웃) + MultiMeshProcessor(fine/coarse)"),
+         "done" if file_contains(ROOT / "src/kim_da/graph.py", "GraphDefinition") else "pending",
+         "explicit edge_index/edge_attr + bipartite graph mapper"),
         ("주기적 체크포인트 저장 (train_real)",
-         "done" if (file_contains(train_py, "checkpoint_every")
-                    or file_contains(RDPS2 / "src/kim_da/experiments/train_real.py", "checkpoint_every")) else "pending",
+         "done" if file_contains(train_py, "checkpoint_every") else "pending",
          "2500 step마다 _step*.pt (resume용 step 기록)"),
         ("3개년(23–25) 20k-step 학습",
-         "done" if has("real_aifs_3yr_20k.pt") else "pending",
-         "real_aifs_3yr_20k.pt (loss 0.0024) @ rdps2"),
+         "done" if baseline_checkpoint.exists() else "pending",
+         "artifacts/three_year_20k/checkpoint.pt (legacy baseline)"),
         ("4계절 in-sample 검증 (수평장+시계열)",
-         "done" if (fc2.is_dir() and any(fc2.glob("timeseries_*.png"))) else "pending",
-         "rdps2/forecasts/ · z500 T+1h ~3.4gpm"),
+         "done" if in_sample_log.exists() else "pending",
+         "artifacts/three_year_20k/validation_in_sample.log"),
         ("2026-05 held-out(out-of-sample) 검증",
-         "done" if (ho2.is_dir() and any(ho2.glob("*.png"))) else "pending",
-         "rdps2/forecasts_heldout/ · in-sample 대비 ±15%, 과적합 없음"),
+         "done" if heldout_log.exists() else "pending",
+         "3개 독립 사례; skill 판정에는 baseline/사례 수 보강 필요"),
         ("5000-step 모델 학습 (구 dilated)",
          "done" if has("real_aifs_5k.pt") else "pending", "real_aifs_5k.pt"),
         ("4D-Var 동화 데모", "done" if has("analysis_5k.pt") else "pending", "analysis_5k.pt"),
         ("위성궤도 OSE (orbit)",
          "done" if has("analysis_orbit.pt", "obs_orbit.npz") else "pending", "orbit 모듈 + 분석장"),
         ("held-out 4계절 확장 (2026 여름/가을/겨울)", "todo", "추가 다운로드 대기"),
-        ("수분장(q/tcwv) 일반화 개선", "todo", "q 가중 손실 · 장기 rollout 학습"),
+        ("explicit graph baseline 비교", "todo", "persistence · legacy · explicit GNN 동일 split 비교"),
     ]
     return [{"label": a, "status": b, "note": c} for a, b, c in m]
 
